@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 	"unicode"
 
@@ -32,8 +33,6 @@ func (a *AdminService) BindRouteKey(ctx context.Context, groupID, routeID uint, 
 	if in.SourceAPIKeyID <= 0 {
 		return nil, routeKeyError("invalid_key_id", "source_api_key_id 必须大于 0")
 	}
-	a.routeKeyBindingMu.Lock()
-	defer a.routeKeyBindingMu.Unlock()
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -47,6 +46,8 @@ func (a *AdminService) BindRouteKey(ctx context.Context, groupID, routeID uint, 
 	if route.GatewayGroupID != groupID {
 		return nil, gorm.ErrRecordNotFound
 	}
+	unlock := a.lockRouteKeyChannel(route.SourceChannelID)
+	defer unlock()
 	channel, sourceGroup, err := a.routeKeySource(ctx, route)
 	if err != nil {
 		return nil, err
@@ -63,6 +64,15 @@ func (a *AdminService) BindRouteKey(ctx context.Context, groupID, routeID uint, 
 		return nil, err
 	}
 	return a.bindValidatedRouteKey(ctx, route, key)
+}
+
+// lockRouteKeyChannel 取渠道级互斥锁。密钥列表 / 稳定密钥名都以渠道为边界，
+// 同渠道的 ensure 与精确绑定必须串行；跨渠道互不影响。
+func (a *AdminService) lockRouteKeyChannel(channelID uint) func() {
+	value, _ := a.routeKeyChannelLocks.LoadOrStore(channelID, &sync.Mutex{})
+	mu := value.(*sync.Mutex)
+	mu.Lock()
+	return mu.Unlock
 }
 
 func (a *AdminService) routeKeySource(ctx context.Context, route *storage.GatewayRoute) (*storage.Channel, *connector.APIKeyGroup, error) {

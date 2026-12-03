@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"sync"
 
 	"github.com/bejix/upstream-ops/backend/storage"
 )
@@ -192,8 +193,6 @@ func (a *AdminService) SaveRoutes(groupID uint, inputs []RouteInput) ([]storage.
 // EnsureKeyRouteResult 单条路由 ensure 结果（失败跳过，不中断其它路由）。
 
 func (a *AdminService) EnsureRouteKeys(ctx context.Context, groupID uint) (*EnsureKeysResult, error) {
-	a.routeKeyBindingMu.Lock()
-	defer a.routeKeyBindingMu.Unlock()
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -205,8 +204,34 @@ func (a *AdminService) EnsureRouteKeys(ctx context.Context, groupID uint) (*Ensu
 		return nil, err
 	}
 	results := make([]EnsureKeyRouteResult, len(routes))
-	for i := range routes {
-		results[i] = a.ensureRouteKeyResult(ctx, groupID, &routes[i])
+	if len(routes) > 0 {
+		// 恢复按 RouteBatchConcurrency 并发；同渠道由渠道级锁串行，避免稳定名称
+		// 相同的新密钥被并发创建，跨渠道仍可并行。
+		sem := make(chan struct{}, a.gatewayRuntime().RouteBatchConcurrency)
+		var wg sync.WaitGroup
+		for i := range routes {
+			i := i
+			r := &routes[i]
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				select {
+				case sem <- struct{}{}:
+					defer func() { <-sem }()
+				case <-ctx.Done():
+					results[i] = EnsureKeyRouteResult{
+						RouteID:    r.ID,
+						SourceKind: r.NormalizeSourceKind(),
+						ChannelID:  r.SourceChannelID,
+						ProviderID: r.GatewayProviderID,
+						Error:      ctx.Err().Error(),
+					}
+					return
+				}
+				results[i] = a.ensureRouteKeyResult(ctx, groupID, r)
+			}()
+		}
+		wg.Wait()
 	}
 
 	list, err := a.Routes.ListByGroupID(groupID)
@@ -270,6 +295,8 @@ func (a *AdminService) ensureRouteKeyResult(
 	rr.Label = a.formatChannelGroupLabel(chName, r.SourceGroupName, r.SourceChannelID)
 	rr.KeyName = a.stableUpstreamKeyName(r.SourceChannelID, r.SourceGroupID, r.SourceGroupName)
 
+	unlock := a.lockRouteKeyChannel(r.SourceChannelID)
+	defer unlock()
 	if err := a.ensureSourceAPIKeyLocked(ctx, groupID, r); err != nil {
 		rr.Error = safeRouteKeyError(err)
 		return rr
@@ -295,8 +322,8 @@ func (a *AdminService) ensureRouteKeyResult(
 // 不再使用 upstream-ops-gw-g{组}-r{路由}（会按路由裂变）。
 
 func (a *AdminService) ensureSourceAPIKey(ctx context.Context, groupID uint, route *storage.GatewayRoute) error {
-	a.routeKeyBindingMu.Lock()
-	defer a.routeKeyBindingMu.Unlock()
+	unlock := a.lockRouteKeyChannel(route.SourceChannelID)
+	defer unlock()
 	return a.ensureSourceAPIKeyLocked(ctx, groupID, route)
 }
 

@@ -10,6 +10,7 @@
 /tmp/
 /upstream-ops
 /upstream-ops.exe
+/upstream-ops-linux-amd64
 /upstream-ops-*.tar
 /upstream-ops.deploy.env
 /docker-compose.deploy.yml
